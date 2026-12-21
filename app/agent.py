@@ -1,5 +1,6 @@
 import json
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Callable, Dict, List, Optional
 
 from app.config import Settings, get_settings
 from app.llm_client import LLMClient
@@ -53,6 +54,9 @@ def run_catering_agent(
     no_cache: bool = False,
     llm_client: Optional[LLMClient] = None,
     settings: Optional[Settings] = None,
+    on_step: Optional[Callable[[Dict[str, Any]], None]] = None,
+    start_step: int = 1,
+    initial_messages: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """Run the wedding catering planner agent (max 6 steps)."""
     cfg = settings or get_settings()
@@ -61,17 +65,22 @@ def run_catering_agent(
     resolved_caterer = caterer_name or _infer_caterer_from_task(task)
     expected_cost = compute_expected_cost(resolved_caterer) if resolved_caterer else None
 
-    messages: List[Dict[str, str]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Task: {task}\nBudget: {int(budget)} INR"},
-    ]
+    messages: List[Dict[str, str]] = (
+        list(initial_messages)
+        if initial_messages is not None
+        else [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"Task: {task}\nBudget: {int(budget)} INR"},
+        ]
+    )
 
     steps: List[Dict[str, Any]] = []
     actual_cost: Optional[int] = None
     final_output: str = ""
     status = "failed"
 
-    for step_index in range(1, cfg.max_steps + 1):
+    for step_index in range(start_step, cfg.max_steps + 1):
+        t0 = time.perf_counter()
         llm_input = list(messages)
         decision = client.chat(messages=llm_input, tools=TOOL_SCHEMAS, no_cache=no_cache)
         action = decision.get("action")
@@ -87,18 +96,20 @@ def run_catering_agent(
                 "actual_cost": actual_cost,
                 "status": status,
             }
-            steps.append(
-                {
-                    "step_index": step_index,
-                    "llm_input": llm_input,
-                    "llm_output": decision,
-                    "tool_name": None,
-                    "tool_args": None,
-                    "tool_result": None,
-                    "injected_fault": False,
-                    "state": state_snapshot,
-                }
-            )
+            step_record = {
+                "step_index": step_index,
+                "llm_input": llm_input,
+                "llm_output": decision,
+                "tool_name": None,
+                "tool_args": None,
+                "tool_result": None,
+                "injected_fault": False,
+                "duration_ms": int((time.perf_counter() - t0) * 1000),
+                "state": state_snapshot,
+            }
+            steps.append(step_record)
+            if on_step is not None:
+                on_step(step_record)
             break
 
         tool_name = decision.get("tool_name")
@@ -123,18 +134,20 @@ def run_catering_agent(
             "actual_cost": actual_cost,
             "status": "running",
         }
-        steps.append(
-            {
-                "step_index": step_index,
-                "llm_input": llm_input,
-                "llm_output": decision,
-                "tool_name": tool_name,
-                "tool_args": tool_args,
-                "tool_result": tool_result,
-                "injected_fault": inject_fault,
-                "state": state_snapshot,
-            }
-        )
+        step_record = {
+            "step_index": step_index,
+            "llm_input": llm_input,
+            "llm_output": decision,
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "tool_result": tool_result,
+            "injected_fault": inject_fault,
+            "duration_ms": int((time.perf_counter() - t0) * 1000),
+            "state": state_snapshot,
+        }
+        steps.append(step_record)
+        if on_step is not None:
+            on_step(step_record)
 
     success = check_success(actual_cost, expected_cost, int(budget))
     return {
