@@ -42,6 +42,7 @@ def record_run(
     budget: int,
     caterer_name: Optional[str] = None,
     fault_step: Optional[int] = None,
+    fault_type: Optional[str] = None,
     no_cache: bool = False,
     llm_client: Optional[LLMClient] = None,
     settings: Optional[Settings] = None,
@@ -73,6 +74,7 @@ def record_run(
             budget=budget,
             caterer_name=caterer_name,
             fault_step=fault_step,
+            fault_type=fault_type,
             no_cache=no_cache,
             llm_client=llm_client,
             settings=cfg,
@@ -283,3 +285,39 @@ def replay_run(
         finally:
             conn.close()
         raise
+
+
+def save_failure_label(
+    db_path: str,
+    run_id: str,
+    failure_source: str,
+    true_root_cause_step: int,
+    failure_type: str,
+    notes: str = "",
+) -> None:
+    """Save a manual failure label into SQLite failure_labels table."""
+    init_db(db_path)
+    conn = get_connection(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO failure_labels (
+                run_id, failure_source, true_root_cause_step, failure_type, notes
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (run_id, failure_source, int(true_root_cause_step), failure_type, notes),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def list_failure_labels(db_path: str) -> Dict[str, Dict[str, Any]]:
+    """Return all manual failure labels keyed by run_id."""
+    init_db(db_path)
+    conn = get_connection(db_path)
+    try:
+        rows = conn.execute("SELECT * FROM failure_labels").fetchall()
+        return {r["run_id"]: dict(r) for r in rows}
+    finally:
+        conn.close()

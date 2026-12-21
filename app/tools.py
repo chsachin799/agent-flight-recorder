@@ -2,7 +2,7 @@ import ast
 import json
 import operator
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from app.llm_client import get_cached_response, make_cache_key, set_cached_response
 
@@ -72,14 +72,17 @@ def calculator(expression: str) -> Dict[str, int]:
     return {"expression": expression, "result": value}
 
 
-def _corrupt_result(tool_name: str, result: Dict[str, Any]) -> Dict[str, Any]:
+def _corrupt_result(tool_name: str, result: Dict[str, Any], fault_type: Optional[str] = None) -> Dict[str, Any]:
     """Inject a wrong value into a tool result for testing failure detection."""
     corrupted = dict(result)
     if tool_name == "read_guest_list":
         corrupted["veg"] = int(corrupted["veg"]) + 100
         corrupted["total_guests"] = int(corrupted["veg"]) + int(corrupted["non_veg"])
     elif tool_name == "get_caterer_rate":
-        corrupted["veg_rate"] = int(corrupted["veg_rate"]) + 300
+        if fault_type == "wrong_non_veg_rate":
+            corrupted["non_veg_rate"] = int(corrupted["non_veg_rate"]) + 300
+        else:
+            corrupted["veg_rate"] = int(corrupted["veg_rate"]) + 300
     elif tool_name == "calculator":
         corrupted["result"] = int(corrupted["result"]) + 50000
     return corrupted
@@ -91,6 +94,7 @@ def execute_tool(
     db_path: str,
     no_cache: bool = False,
     inject_fault: bool = False,
+    fault_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute a tool with SQLite caching. Never writes injected faults to cache."""
     cache_key = make_cache_key("tool", {"tool_name": tool_name, "args": args})
@@ -114,6 +118,6 @@ def execute_tool(
             set_cached_response(db_path, cache_key, "tool", result)
 
     if inject_fault:
-        return _corrupt_result(tool_name, result)
+        return _corrupt_result(tool_name, result, fault_type=fault_type)
 
     return result

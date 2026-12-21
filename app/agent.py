@@ -15,12 +15,15 @@ You have 3 tools:
 2. get_caterer_rate(caterer_name) -> returns veg_rate, non_veg_rate in integer rupees
 3. calculator(expression) -> evaluates an arithmetic expression and returns integer result
 
-Respond ONLY with valid JSON in one of two formats:
+Respond ONLY with valid JSON in one of three formats:
 To call a tool:
 {"thought": "...", "action": "tool_call", "tool_name": "...", "tool_args": {...}}
 
-To finish:
+To finish with a cost:
 {"thought": "...", "action": "final_answer", "total_cost": 123456, "within_budget": true, "summary": "..."}
+
+If the task cannot be completed due to missing, unknown, or ambiguous information:
+{"thought": "...", "action": "cannot_be_done", "reason": "..."}
 """
 
 
@@ -39,11 +42,26 @@ def _infer_caterer_from_task(task: str) -> Optional[str]:
     return None
 
 
-def check_success(actual_cost: Optional[int], expected_cost: Optional[int], budget: int) -> bool:
-    """Code-based success check: exact integer cost match and within budget."""
+def check_success(
+    actual_cost: Optional[int],
+    expected_cost: Optional[int],
+    budget: int,
+    actual_within_budget: Optional[bool] = None,
+    expected_cannot_be_done: bool = False,
+    actual_cannot_be_done: bool = False,
+) -> bool:
+    """Code-based success check: exact cost + within_budget verdict, or cannot_be_done."""
+    if expected_cannot_be_done:
+        return bool(actual_cannot_be_done)
+    if actual_cannot_be_done:
+        return False
     if actual_cost is None or expected_cost is None:
         return False
-    return int(actual_cost) == int(expected_cost) and int(actual_cost) <= int(budget)
+    cost_ok = int(actual_cost) == int(expected_cost)
+    expected_within = int(expected_cost) <= int(budget)
+    if actual_within_budget is None:
+        return cost_ok and expected_within
+    return cost_ok and (bool(actual_within_budget) == expected_within)
 
 
 def run_catering_agent(
@@ -51,6 +69,7 @@ def run_catering_agent(
     budget: int,
     caterer_name: Optional[str] = None,
     fault_step: Optional[int] = None,
+    fault_type: Optional[str] = None,
     no_cache: bool = False,
     llm_client: Optional[LLMClient] = None,
     settings: Optional[Settings] = None,
@@ -76,6 +95,8 @@ def run_catering_agent(
 
     steps: List[Dict[str, Any]] = []
     actual_cost: Optional[int] = None
+    actual_within_budget: Optional[bool] = None
+    actual_cannot_be_done: bool = False
     final_output: str = ""
     status = "failed"
 
@@ -86,9 +107,14 @@ def run_catering_agent(
         cache_hit = bool(getattr(client, "last_cache_hit", False))
         action = decision.get("action")
 
-        if action == "final_answer":
-            actual_cost = int(decision["total_cost"]) if "total_cost" in decision else None
-            final_output = str(decision.get("summary", ""))
+        if action in ("final_answer", "cannot_be_done"):
+            if action == "cannot_be_done":
+                actual_cannot_be_done = True
+                final_output = str(decision.get("reason", "cannot_be_done"))
+            else:
+                actual_cost = int(decision["total_cost"]) if "total_cost" in decision else None
+                actual_within_budget = decision.get("within_budget")
+                final_output = str(decision.get("summary", ""))
             status = "completed"
             state_snapshot = {
                 "step_index": step_index,
@@ -124,6 +150,7 @@ def run_catering_agent(
             db_path=cfg.db_path,
             no_cache=no_cache,
             inject_fault=inject_fault,
+            fault_type=fault_type,
         )
 
         messages.append({"role": "assistant", "content": json.dumps(decision)})
@@ -152,12 +179,20 @@ def run_catering_agent(
         if on_step is not None:
             on_step(step_record)
 
-    success = check_success(actual_cost, expected_cost, int(budget))
+    success = check_success(
+        actual_cost,
+        expected_cost,
+        int(budget),
+        actual_within_budget=actual_within_budget,
+        actual_cannot_be_done=actual_cannot_be_done,
+    )
     return {
         "task": task,
         "budget": int(budget),
         "expected_cost": int(expected_cost) if expected_cost is not None else None,
         "actual_cost": actual_cost,
+        "actual_within_budget": actual_within_budget,
+        "actual_cannot_be_done": actual_cannot_be_done,
         "success": success,
         "fault_step": fault_step,
         "status": status,

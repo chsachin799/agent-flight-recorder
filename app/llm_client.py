@@ -1,5 +1,6 @@
 import hashlib
 import json
+import time
 from typing import Any, Callable, Dict, List, Optional
 import httpx
 
@@ -138,8 +139,7 @@ class LLMClient:
             body["parallel_tool_calls"] = False
 
         with httpx.Client(timeout=30.0) as client:
-            resp = client.post(url, headers=headers, json=body)
-            resp.raise_for_status()
+            resp = self._post_with_retry(client, url, headers=headers, json=body)
             message = resp.json()["choices"][0]["message"]
 
         tool_calls = message.get("tool_calls") or []
@@ -180,7 +180,19 @@ class LLMClient:
             },
         }
         with httpx.Client(timeout=30.0) as client:
-            resp = client.post(url, headers=headers, json=body)
-            resp.raise_for_status()
+            resp = self._post_with_retry(client, url, headers=headers, json=body)
             text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
             return json.loads(text)
+
+    @staticmethod
+    def _post_with_retry(client: httpx.Client, url: str, max_retries: int = 3, **kwargs: Any) -> httpx.Response:
+        for attempt in range(max_retries + 1):
+            resp = client.post(url, **kwargs)
+            if getattr(resp, "status_code", 200) == 429 and attempt < max_retries:
+                retry_after = float(resp.headers.get("retry-after", 2.0))
+                time.sleep(retry_after)
+                continue
+            resp.raise_for_status()
+            return resp
+        resp.raise_for_status()
+        return resp

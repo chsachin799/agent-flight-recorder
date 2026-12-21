@@ -10,7 +10,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from app.config import get_settings
-from app.recorder import get_run, list_runs, replay_run
+from app.recorder import get_run, list_failure_labels, list_runs, replay_run, save_failure_label
 
 
 st.set_page_config(page_title="Agent Flight Recorder", layout="wide")
@@ -31,9 +31,9 @@ def _success_badge(run: Dict[str, Any]) -> str:
     return "✅ SUCCESS" if run.get("success") else "❌ FAILED"
 
 
-def _render_step(step: Dict[str, Any], highlight_field: Optional[str] = None) -> None:
+def _render_step(step: Dict[str, Any], highlight_field: Optional[str] = None, hide_fault_info: bool = False) -> None:
     cache_label = "CACHED" if step.get("state", {}).get("cache_hit") else "LIVE"
-    fault_label = " | ⚠️ FAULT INJECTED" if step.get("injected_fault") else ""
+    fault_label = "" if hide_fault_info else (" | ⚠️ FAULT INJECTED" if step.get("injected_fault") else "")
     header = f"Step {step['step_index']} — [{cache_label}]{fault_label}"
 
     with st.expander(header, expanded=True):
@@ -45,6 +45,39 @@ def _render_step(step: Dict[str, Any], highlight_field: Optional[str] = None) ->
             if highlight_field and step.get("tool_result") and highlight_field in step["tool_result"]:
                 st.success(f"Edited field `{highlight_field}` → `{step['tool_result'][highlight_field]}`")
 
+
+page = st.sidebar.radio("Page", ["Timeline & Replay", "Label Failures"])
+
+if page == "Label Failures":
+    st.subheader("Manual Failure Labeling (Injected Fault Info Hidden)")
+    failed_runs = [r for r in runs if r["status"] == "completed" and not r.get("success")]
+    if not failed_runs:
+        st.info("No failed runs to label.")
+        st.stop()
+
+    existing_labels = list_failure_labels(db_path)
+    label_options = {
+        f"{r['id']} | {'🏷️ LABELED' if r['id'] in existing_labels else 'UNLABELED'} | {r['task'][:40]}": r["id"]
+        for r in failed_runs
+    }
+    chosen_fail_label = st.selectbox("Select Failed Run", list(label_options.keys()))
+    fail_run = get_run(db_path, label_options[chosen_fail_label])
+    if fail_run:
+        st.write(f"**Task:** {fail_run['task']} | **Budget:** ₹{fail_run['budget']} | **Actual:** ₹{fail_run['actual_cost']}")
+        for s in fail_run["steps"]:
+            _render_step(s, hide_fault_info=True)
+
+        prev = existing_labels.get(fail_run["id"], {})
+        with st.form("label_form"):
+            source = st.selectbox("Failure Source", ["natural", "injected"], index=0 if prev.get("failure_source", "natural") == "natural" else 1)
+            max_s = max(1, len(fail_run["steps"]))
+            root_step = st.number_input("True Root Cause Step", min_value=1, max_value=max_s, value=int(prev.get("true_root_cause_step", 1)))
+            ftype = st.selectbox("Failure Type", ["wrong_tool_value", "bad_math", "hallucinated_arg", "wrong_verdict", "other"])
+            notes = st.text_input("Notes", value=prev.get("notes", ""))
+            if st.form_submit_button("Save Label"):
+                save_failure_label(db_path, fail_run["id"], source, int(root_step), ftype, notes)
+                st.success(f"Saved label for `{fail_run['id']}`!")
+    st.stop()
 
 # Sidebar: Run selector
 run_options = {
@@ -104,17 +137,22 @@ else:
         value=json.dumps(chosen_step["tool_result"], indent=2),
         height=150,
     )
-    edited_field_input = st.text_input("Changed field name (optional, for highlighting)", value="veg_rate")
 
     if st.button("Replay from this step", type="primary"):
         try:
             edited_obj = json.loads(edited_json_str)
+            orig_obj = chosen_step.get("tool_result") or {}
+            changed_keys = [
+                k for k in set(orig_obj.keys()) | set(edited_obj.keys())
+                if orig_obj.get(k) != edited_obj.get(k)
+            ]
+            detected_field = ", ".join(sorted(changed_keys)) if changed_keys else None
             new_run = replay_run(
                 db_path=db_path,
                 parent_run_id=run["id"],
                 from_step=chosen_step["step_index"],
                 edited_tool_result=edited_obj,
-                edited_field=edited_field_input.strip() or None,
+                edited_field=detected_field,
             )
             st.success(f"Replayed! New run_id: `{new_run['id']}` — Refresh or select it in the sidebar.")
             st.rerun()
