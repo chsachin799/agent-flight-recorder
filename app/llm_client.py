@@ -54,6 +54,7 @@ class LLMClient:
     ):
         self.settings = settings or get_settings()
         self.transport_fn = transport_fn
+        self.last_cache_hit: bool = False
 
     def chat(
         self,
@@ -73,9 +74,11 @@ class LLMClient:
         }
         cache_key = make_cache_key("llm", cache_payload)
 
+        self.last_cache_hit = False
         if not no_cache:
             cached = get_cached_response(self.settings.db_path, cache_key)
             if cached is not None:
+                self.last_cache_hit = True
                 return cached
 
         if self.transport_fn is not None:

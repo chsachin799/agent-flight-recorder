@@ -83,6 +83,7 @@ def run_catering_agent(
         t0 = time.perf_counter()
         llm_input = list(messages)
         decision = client.chat(messages=llm_input, tools=TOOL_SCHEMAS, no_cache=no_cache)
+        cache_hit = bool(getattr(client, "last_cache_hit", False))
         action = decision.get("action")
 
         if action == "final_answer":
@@ -95,6 +96,7 @@ def run_catering_agent(
                 "budget": int(budget),
                 "actual_cost": actual_cost,
                 "status": status,
+                "cache_hit": cache_hit,
             }
             step_record = {
                 "step_index": step_index,
@@ -133,6 +135,7 @@ def run_catering_agent(
             "budget": int(budget),
             "actual_cost": actual_cost,
             "status": "running",
+            "cache_hit": cache_hit,
         }
         step_record = {
             "step_index": step_index,
