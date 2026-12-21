@@ -45,6 +45,15 @@ def set_cached_response(db_path: str, cache_key: str, kind: str, response: Dict[
         conn.close()
 
 
+class RateLimitTooLongError(Exception):
+    """Raised when HTTP 429 retry-after exceeds the max wait threshold."""
+
+    def __init__(self, retry_after: float, message: str) -> None:
+        self.retry_after = retry_after
+        self.message = message
+        super().__init__(f"Rate limit wait {retry_after}s > 120s: {message}")
+
+
 class LLMClient:
     """Lightweight Groq/Gemini client with SQLite response caching."""
 
@@ -190,6 +199,14 @@ class LLMClient:
             resp = client.post(url, **kwargs)
             if getattr(resp, "status_code", 200) == 429 and attempt < max_retries:
                 retry_after = float(resp.headers.get("retry-after", 2.0))
+                err_msg = getattr(resp, "text", "") or ""
+                try:
+                    err_msg = resp.json().get("error", {}).get("message", err_msg)
+                except Exception:
+                    pass
+                print(f"Rate limited (HTTP 429): retry-after {retry_after}s — {err_msg}")
+                if retry_after > 120:
+                    raise RateLimitTooLongError(retry_after, err_msg)
                 time.sleep(retry_after)
                 continue
             resp.raise_for_status()

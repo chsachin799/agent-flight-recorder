@@ -107,7 +107,7 @@ def test_deterministic_fault_spread_and_skip_unfired(tmp_path: Path, capsys: Any
 
     # Deterministic per task_id
     assert choose_fault_for_task(1) == choose_fault_for_task(1)
-    assert len({choose_fault_for_task(i) for i in range(1, 5)}) == 4
+    assert len({choose_fault_for_task(i) for i in range(1, 4)}) == 3
 
     # Fault at step 5 on a 4-step run never fires -> skipped and reported
     db_path = str(tmp_path / "skip_unfired.db")
@@ -130,3 +130,55 @@ def test_deterministic_fault_spread_and_skip_unfired(tmp_path: Path, capsys: Any
     assert len(list_runs(db_path)) == 0
     captured = capsys.readouterr()
     assert "never fired" in captured.out
+
+
+def test_stale_running_marked_failed_and_not_counted(tmp_path: Path) -> None:
+    from run_batch import mark_stale_running_as_failed
+
+    db_path = str(tmp_path / "stale.db")
+    init_db(db_path)
+    conn = get_connection(db_path)
+    conn.execute("INSERT INTO runs (id, task, budget, fault_step, status) VALUES ('r1', 'T1', 100, NULL, 'running')")
+    conn.execute("INSERT INTO runs (id, task, budget, fault_step, status) VALUES ('r2', 'T1', 100, NULL, 'completed')")
+    conn.commit()
+    conn.close()
+
+    assert count_completed_runs(db_path, "T1", 100, None) == 1
+    assert mark_stale_running_as_failed(db_path) == 1
+    assert count_completed_runs(db_path, "T1", 100, None) == 1
+
+
+def test_http_429_over_120s_raises_without_sleeping(tmp_path: Path, monkeypatch: Any) -> None:
+    import pytest
+    from app.llm_client import RateLimitTooLongError
+
+    slept = []
+
+    class _FakeResp:
+        status_code = 429
+        headers = {"retry-after": "150"}
+        text = '{"error": {"message": "Rate limit reached"}}'
+
+        def json(self) -> Dict[str, Any]:
+            return {"error": {"message": "Rate limit reached"}}
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        def post(self, url: str, **kwargs: Any) -> _FakeResp:
+            return _FakeResp()
+
+    monkeypatch.setattr("app.llm_client.httpx.Client", _FakeClient)
+    monkeypatch.setattr("app.llm_client.time.sleep", lambda s: slept.append(s))
+
+    client = LLMClient(settings=Settings(llm_provider="groq", llm_api_key="k", db_path=str(tmp_path / "r2.db")))
+    with pytest.raises(RateLimitTooLongError):
+        client.chat([{"role": "user", "content": "Hi"}], [], no_cache=True)
+    assert slept == []

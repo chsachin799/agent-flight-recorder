@@ -5,7 +5,7 @@ from typing import Optional, Tuple
 from app.agent import check_success
 from app.config import get_settings
 from app.db import get_connection, init_db
-from app.llm_client import LLMClient
+from app.llm_client import LLMClient, RateLimitTooLongError
 from app.recorder import record_run
 from app.tasks import TASK_SUITE, compute_task_expected
 
@@ -14,7 +14,6 @@ FAULT_CONFIGS = [
     (1, "wrong_veg_count"),
     (2, "wrong_veg_rate"),
     (2, "wrong_non_veg_rate"),
-    (3, "wrong_calc_result"),
 ]
 
 
@@ -23,18 +22,29 @@ def choose_fault_for_task(task_id: int) -> Tuple[int, str]:
     return FAULT_CONFIGS[int(task_id) % len(FAULT_CONFIGS)]
 
 
+def mark_stale_running_as_failed(db_path: str) -> int:
+    """Mark any interrupted 'running' runs as 'failed'."""
+    conn = get_connection(db_path)
+    try:
+        cur = conn.execute("UPDATE runs SET status = 'failed' WHERE status = 'running'")
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def count_completed_runs(db_path: str, task: str, budget: int, fault_step: Optional[int]) -> int:
-    """Count non-crashed runs for (task, budget, fault_step) so crashed runs are retried."""
+    """Count only status='completed' runs for (task, budget, fault_step)."""
     conn = get_connection(db_path)
     try:
         if fault_step is None:
             row = conn.execute(
-                "SELECT COUNT(*) FROM runs WHERE task = ? AND budget = ? AND fault_step IS NULL AND status != 'failed'",
+                "SELECT COUNT(*) FROM runs WHERE task = ? AND budget = ? AND fault_step IS NULL AND status = 'completed'",
                 (task, budget),
             ).fetchone()
         else:
             row = conn.execute(
-                "SELECT COUNT(*) FROM runs WHERE task = ? AND budget = ? AND fault_step = ? AND status != 'failed'",
+                "SELECT COUNT(*) FROM runs WHERE task = ? AND budget = ? AND fault_step = ? AND status = 'completed'",
                 (task, budget, fault_step),
             ).fetchone()
         return int(row[0])
@@ -106,26 +116,39 @@ def main() -> None:
 
     cfg = get_settings()
     init_db(cfg.db_path)
+    stale = mark_stale_running_as_failed(cfg.db_path)
+    if stale:
+        print(f"Marked {stale} stale 'running' run(s) as 'failed'.")
 
-    for spec in TASK_SUITE[: args.limit]:
-        done_natural = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], None)
-        for trial in range(done_natural + 1, args.natural_repeats + 1):
-            print(f"[NATURAL] Task {spec['id']} ({trial}/{args.natural_repeats})...")
-            try:
-                run_one_trial(spec, fault_step=None, fault_type=None, db_path=cfg.db_path)
-            except Exception as exc:
-                print(f"  -> CRASHED (will retry on resume): {exc}")
-            time.sleep(args.delay)
+    try:
+        for spec in TASK_SUITE[: args.limit]:
+            done_natural = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], None)
+            for trial in range(done_natural + 1, args.natural_repeats + 1):
+                print(f"[NATURAL] Task {spec['id']} ({trial}/{args.natural_repeats})...")
+                try:
+                    run_one_trial(spec, fault_step=None, fault_type=None, db_path=cfg.db_path)
+                except RateLimitTooLongError as exc:
+                    print(f"Stopping batch: wait {int(exc.retry_after)}s (>120s) and resume later.")
+                    return
+                except Exception as exc:
+                    print(f"  -> CRASHED (will retry on resume): {exc}")
+                time.sleep(args.delay)
 
-        fault_step, fault_type = choose_fault_for_task(spec["id"])
-        done_fault = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], fault_step)
-        if done_fault == 0:
-            print(f"[FAULT] Task {spec['id']} (fault_step={fault_step}, fault_type={fault_type})...")
-            try:
-                run_one_trial(spec, fault_step=fault_step, fault_type=fault_type, db_path=cfg.db_path)
-            except Exception as exc:
-                print(f"  -> CRASHED (will retry on resume): {exc}")
-            time.sleep(args.delay)
+            fault_step, fault_type = choose_fault_for_task(spec["id"])
+            done_fault = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], fault_step)
+            if done_fault == 0:
+                print(f"[FAULT] Task {spec['id']} (fault_step={fault_step}, fault_type={fault_type})...")
+                try:
+                    run_one_trial(spec, fault_step=fault_step, fault_type=fault_type, db_path=cfg.db_path)
+                except RateLimitTooLongError as exc:
+                    print(f"Stopping batch: wait {int(exc.retry_after)}s (>120s) and resume later.")
+                    return
+                except Exception as exc:
+                    print(f"  -> CRASHED (will retry on resume): {exc}")
+                time.sleep(args.delay)
+    except KeyboardInterrupt:
+        mark_stale_running_as_failed(cfg.db_path)
+        print("\nInterrupted (Ctrl+C). Marked any running runs as failed. Resume anytime.")
 
 
 if __name__ == "__main__":
