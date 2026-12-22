@@ -17,9 +17,43 @@ FAULT_CONFIGS = [
 ]
 
 
-def choose_fault_for_task(task_id: int) -> Tuple[int, str]:
-    """Deterministically choose (fault_step, fault_type) for a task."""
-    return FAULT_CONFIGS[int(task_id) % len(FAULT_CONFIGS)]
+def choose_fault_for_task(spec_or_id) -> Optional[Tuple[int, str]]:
+    """Deterministically choose (fault_step, fault_type) for a task, or None if no fault applies."""
+    if isinstance(spec_or_id, dict):
+        if spec_or_id.get("cannot_be_done"):
+            return None
+        task_id = int(spec_or_id["id"])
+        configs = (
+            [c for c in FAULT_CONFIGS if c[1] != "wrong_non_veg_rate"]
+            if spec_or_id.get("all_veg")
+            else FAULT_CONFIGS
+        )
+        return configs[task_id % len(configs)]
+    return FAULT_CONFIGS[int(spec_or_id) % len(FAULT_CONFIGS)]
+
+
+def is_fault_skipped(db_path: str, task_id: int, fault_step: int, fault_type: str) -> bool:
+    conn = get_connection(db_path)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM skipped_faults WHERE task_id = ? AND fault_step = ? AND fault_type = ?",
+            (task_id, fault_step, fault_type),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def record_skipped_fault(db_path: str, task_id: int, fault_step: int, fault_type: str, reason: str) -> None:
+    conn = get_connection(db_path)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO skipped_faults (task_id, fault_step, fault_type, reason) VALUES (?, ?, ?, ?)",
+            (task_id, fault_step, fault_type, reason),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def mark_stale_running_as_failed(db_path: str) -> int:
@@ -83,6 +117,7 @@ def run_one_trial(
     )
     if fault_step is not None and not any(s.get("injected_fault") for s in res["steps"]):
         _delete_run(db_path, res["run_id"])
+        record_skipped_fault(db_path, int(spec["id"]), fault_step, fault_type or "", "never fired")
         print(f"  -> SKIPPED: fault at step {fault_step} ({fault_type}) never fired for Task {spec['id']}")
         return None
 
@@ -94,11 +129,13 @@ def run_one_trial(
         expected_cannot_be_done=expected["cannot_be_done"],
         actual_cannot_be_done=res.get("actual_cannot_be_done", False),
     )
+    excluded = 1 if (fault_step is not None and actual_success) else 0
+    excluded_reason = "fault had no effect" if excluded else None
     conn = get_connection(db_path)
     try:
         conn.execute(
-            "UPDATE runs SET expected_cost = ?, success = ? WHERE id = ?",
-            (expected["expected_cost"], 1 if actual_success else 0, res["run_id"]),
+            "UPDATE runs SET expected_cost = ?, success = ?, excluded = ?, excluded_reason = ? WHERE id = ?",
+            (expected["expected_cost"], 1 if actual_success else 0, excluded, excluded_reason, res["run_id"]),
         )
         conn.commit()
     finally:
@@ -134,18 +171,20 @@ def main() -> None:
                     print(f"  -> CRASHED (will retry on resume): {exc}")
                 time.sleep(args.delay)
 
-            fault_step, fault_type = choose_fault_for_task(spec["id"])
-            done_fault = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], fault_step)
-            if done_fault == 0:
-                print(f"[FAULT] Task {spec['id']} (fault_step={fault_step}, fault_type={fault_type})...")
-                try:
-                    run_one_trial(spec, fault_step=fault_step, fault_type=fault_type, db_path=cfg.db_path)
-                except RateLimitTooLongError as exc:
-                    print(f"Stopping batch: wait {int(exc.retry_after)}s (>120s) and resume later.")
-                    return
-                except Exception as exc:
-                    print(f"  -> CRASHED (will retry on resume): {exc}")
-                time.sleep(args.delay)
+            fault_cfg = choose_fault_for_task(spec)
+            if fault_cfg is not None:
+                fault_step, fault_type = fault_cfg
+                done_fault = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], fault_step)
+                if done_fault == 0 and not is_fault_skipped(cfg.db_path, int(spec["id"]), fault_step, fault_type):
+                    print(f"[FAULT] Task {spec['id']} (fault_step={fault_step}, fault_type={fault_type})...")
+                    try:
+                        run_one_trial(spec, fault_step=fault_step, fault_type=fault_type, db_path=cfg.db_path)
+                    except RateLimitTooLongError as exc:
+                        print(f"Stopping batch: wait {int(exc.retry_after)}s (>120s) and resume later.")
+                        return
+                    except Exception as exc:
+                        print(f"  -> CRASHED (will retry on resume): {exc}")
+                    time.sleep(args.delay)
     except KeyboardInterrupt:
         mark_stale_running_as_failed(cfg.db_path)
         print("\nInterrupted (Ctrl+C). Marked any running runs as failed. Resume anytime.")

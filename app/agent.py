@@ -171,7 +171,7 @@ def run_catering_agent(
             "tool_name": tool_name,
             "tool_args": tool_args,
             "tool_result": tool_result,
-            "injected_fault": inject_fault,
+            "injected_fault": inject_fault and "error" not in tool_result,
             "duration_ms": int((time.perf_counter() - t0) * 1000),
             "state": state_snapshot,
         }

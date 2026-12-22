@@ -52,6 +52,15 @@ CREATE TABLE IF NOT EXISTS failure_labels (
     failure_type TEXT NOT NULL,
     notes TEXT
 );
+
+CREATE TABLE IF NOT EXISTS skipped_faults (
+    task_id INTEGER NOT NULL,
+    fault_step INTEGER NOT NULL,
+    fault_type TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (task_id, fault_step, fault_type)
+);
 """
 
 

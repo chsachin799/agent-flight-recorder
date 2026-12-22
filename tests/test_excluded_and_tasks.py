@@ -70,3 +70,72 @@ def test_unknown_caterer_returns_error_dict_while_other_errors_raise(tmp_path: P
 
     with pytest.raises(ValueError):
         execute_tool("nonexistent_tool", {}, db_path)
+
+
+def test_fault_injection_on_error_result_does_not_crash(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "test.db")
+    res = execute_tool(
+        "get_caterer_rate",
+        {"caterer_name": "Golden Lotus"},
+        db_path,
+        inject_fault=True,
+        fault_type="wrong_veg_rate",
+    )
+    assert res == {"error": "Unknown caterer: Golden Lotus"}
+
+
+def test_choose_fault_for_task_and_skipped_faults(tmp_path: Path) -> None:
+    from run_batch import choose_fault_for_task, is_fault_skipped, record_skipped_fault
+
+    assert choose_fault_for_task({"id": 26, "cannot_be_done": True}) is None
+    for tid in (20, 21, 22, 23):
+        cfg = choose_fault_for_task({"id": tid, "all_veg": True})
+        assert cfg is not None
+        assert cfg[1] != "wrong_non_veg_rate"
+
+    db_path = str(tmp_path / "test.db")
+    init_db(db_path)
+    assert is_fault_skipped(db_path, 20, 1, "wrong_veg_count") is False
+    record_skipped_fault(db_path, 20, 1, "wrong_veg_count", "never fired")
+    assert is_fault_skipped(db_path, 20, 1, "wrong_veg_count") is True
+
+
+def test_fault_had_no_effect_excluded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import run_batch
+
+    db_path = str(tmp_path / "test.db")
+    init_db(db_path)
+    conn = get_connection(db_path)
+    conn.execute(
+        "INSERT INTO runs (id, task, budget, status) VALUES (?, ?, ?, ?)",
+        ("r_no_effect", "task 23", 140000, "completed"),
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(
+        run_batch,
+        "record_run",
+        lambda **kwargs: {
+            "run_id": "r_no_effect",
+            "actual_cost": 136500,
+            "actual_within_budget": True,
+            "actual_cannot_be_done": False,
+            "steps": [{"step_index": 2, "injected_fault": True}],
+        },
+    )
+    monkeypatch.setattr(
+        run_batch,
+        "compute_task_expected",
+        lambda spec: {"expected_cost": 136500, "cannot_be_done": False},
+    )
+
+    spec = {"id": 23, "task": "task 23", "budget": 140000, "caterer": "Royal Spice"}
+    run_batch.run_one_trial(spec, fault_step=2, fault_type="wrong_veg_rate", db_path=db_path)
+
+    rows = list_runs(db_path, include_excluded=True)
+    assert len(rows) == 1
+    assert rows[0]["success"] == 1
+    assert rows[0]["excluded"] == 1
+    assert rows[0]["excluded_reason"] == "fault had no effect"
+    assert list_runs(db_path, include_excluded=False) == []

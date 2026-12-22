@@ -76,14 +76,22 @@ def _corrupt_result(tool_name: str, result: Dict[str, Any], fault_type: Optional
     """Inject a wrong value into a tool result for testing failure detection."""
     corrupted = dict(result)
     if tool_name == "read_guest_list":
+        if "veg" not in corrupted or "non_veg" not in corrupted:
+            return result
         corrupted["veg"] = int(corrupted["veg"]) + 100
         corrupted["total_guests"] = int(corrupted["veg"]) + int(corrupted["non_veg"])
     elif tool_name == "get_caterer_rate":
         if fault_type == "wrong_non_veg_rate":
+            if "non_veg_rate" not in corrupted:
+                return result
             corrupted["non_veg_rate"] = int(corrupted["non_veg_rate"]) + 300
         else:
+            if "veg_rate" not in corrupted:
+                return result
             corrupted["veg_rate"] = int(corrupted["veg_rate"]) + 300
     elif tool_name == "calculator":
+        if "result" not in corrupted:
+            return result
         corrupted["result"] = int(corrupted["result"]) + 50000
     return corrupted
 
