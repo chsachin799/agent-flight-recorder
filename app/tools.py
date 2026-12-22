@@ -62,7 +62,7 @@ def read_guest_list() -> Dict[str, Any]:
 def get_caterer_rate(caterer_name: str) -> Dict[str, Any]:
     key = caterer_name.strip().lower()
     if key not in CATERER_RATES:
-        raise ValueError(f"Unknown caterer: {caterer_name}")
+        return {"error": f"Unknown caterer: {caterer_name}"}
     return {"caterer": caterer_name, **CATERER_RATES[key]}
 
 

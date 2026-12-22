@@ -1,8 +1,11 @@
 from pathlib import Path
 
+import pytest
+
 from app.db import get_connection, init_db
 from app.recorder import exclude_runs, list_runs
 from app.tasks import TASK_SUITE, compute_task_expected
+from app.tools import execute_tool, get_caterer_rate
 from run_batch import count_completed_runs
 
 
@@ -53,3 +56,17 @@ def test_exclude_runs_hides_from_eval_and_resume_without_deleting(tmp_path: Path
     assert [r["id"] for r in eval_runs] == ["r2"]
 
     assert count_completed_runs(db_path, "task A", 1000, None) == 1
+
+
+def test_unknown_caterer_returns_error_dict_while_other_errors_raise(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "test.db")
+    res = get_caterer_rate("Golden Lotus")
+    assert "error" in res
+    assert "Golden Lotus" in res["error"]
+
+    exec_res = execute_tool("get_caterer_rate", {"caterer_name": "Taj Banquet"}, db_path)
+    assert "error" in exec_res
+    assert "Taj Banquet" in exec_res["error"]
+
+    with pytest.raises(ValueError):
+        execute_tool("nonexistent_tool", {}, db_path)
