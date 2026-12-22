@@ -39,12 +39,12 @@ def count_completed_runs(db_path: str, task: str, budget: int, fault_step: Optio
     try:
         if fault_step is None:
             row = conn.execute(
-                "SELECT COUNT(*) FROM runs WHERE task = ? AND budget = ? AND fault_step IS NULL AND status = 'completed'",
+                "SELECT COUNT(*) FROM runs WHERE task = ? AND budget = ? AND fault_step IS NULL AND status = 'completed' AND COALESCE(excluded, 0) = 0",
                 (task, budget),
             ).fetchone()
         else:
             row = conn.execute(
-                "SELECT COUNT(*) FROM runs WHERE task = ? AND budget = ? AND fault_step = ? AND status = 'completed'",
+                "SELECT COUNT(*) FROM runs WHERE task = ? AND budget = ? AND fault_step = ? AND status = 'completed' AND COALESCE(excluded, 0) = 0",
                 (task, budget, fault_step),
             ).fetchone()
         return int(row[0])

@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS runs (
     replayed_from_step INTEGER,
     edited_step INTEGER,
     edited_field TEXT,
+    excluded BOOLEAN DEFAULT 0,
+    excluded_reason TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -66,6 +68,11 @@ def init_db(db_path: str) -> None:
     conn = get_connection(db_path)
     try:
         conn.executescript(SCHEMA_SQL)
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "excluded" not in cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN excluded BOOLEAN DEFAULT 0")
+        if "excluded_reason" not in cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN excluded_reason TEXT")
         conn.commit()
     finally:
         conn.close()

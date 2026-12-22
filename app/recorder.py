@@ -113,12 +113,35 @@ def record_run(
         raise
 
 
-def list_runs(db_path: str) -> List[Dict[str, Any]]:
+def list_runs(db_path: str, include_excluded: bool = True) -> List[Dict[str, Any]]:
     init_db(db_path)
     conn = get_connection(db_path)
     try:
-        rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC, rowid DESC").fetchall()
+        if include_excluded:
+            rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC, rowid DESC").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE COALESCE(excluded, 0) = 0 ORDER BY created_at DESC, rowid DESC"
+            ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def exclude_runs(db_path: str, run_ids: List[str], reason: str) -> int:
+    """Mark runs as excluded with a reason without deleting them."""
+    if not run_ids:
+        return 0
+    init_db(db_path)
+    conn = get_connection(db_path)
+    try:
+        placeholders = ",".join("?" for _ in run_ids)
+        cur = conn.execute(
+            f"UPDATE runs SET excluded = 1, excluded_reason = ? WHERE id IN ({placeholders})",
+            [reason, *run_ids],
+        )
+        conn.commit()
+        return cur.rowcount
     finally:
         conn.close()
 

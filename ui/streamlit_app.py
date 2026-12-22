@@ -50,7 +50,9 @@ page = st.sidebar.radio("Page", ["Timeline & Replay", "Label Failures"])
 
 if page == "Label Failures":
     st.subheader("Manual Failure Labeling (Injected Fault Info Hidden)")
-    failed_runs = [r for r in runs if r["status"] == "completed" and not r.get("success")]
+    failed_runs = [
+        r for r in runs if r["status"] == "completed" and not r.get("success") and not r.get("excluded")
+    ]
     if not failed_runs:
         st.info("No failed runs to label.")
         st.stop()
