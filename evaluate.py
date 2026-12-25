@@ -30,10 +30,13 @@ def load_labeled_failures(db_path: str) -> List[Dict[str, Any]]:
     rows = conn.execute(
         """
         SELECT r.id AS run_id, r.task, r.budget, r.fault_step,
-               fl.failure_source, fl.true_root_cause_step, fl.failure_type
+               fl.true_root_cause_step AS label_step,
+               fl.failure_type AS label_type
         FROM runs r
-        JOIN failure_labels fl ON fl.run_id = r.id
+        LEFT JOIN failure_labels fl ON fl.run_id = r.id
         WHERE COALESCE(r.excluded, 0) = 0
+          AND (r.status = 'failed' OR COALESCE(r.success, 0) = 0)
+          AND (r.fault_step IS NOT NULL OR fl.true_root_cause_step IS NOT NULL)
         """
     ).fetchall()
     result = []
@@ -48,6 +51,8 @@ def load_labeled_failures(db_path: str) -> List[Dict[str, Any]]:
             (r["run_id"],),
         ).fetchall()
         item = dict(r)
+        item["true_root_cause_step"] = r["fault_step"] if r["fault_step"] is not None else r["label_step"]
+        item["failure_type"] = r["label_type"] or ("injected_fault" if r["fault_step"] is not None else "natural")
         item["steps"] = [dict(s) for s in steps]
         result.append(item)
     conn.close()
@@ -60,7 +65,6 @@ def evaluate_predictions(records: List[Dict[str, Any]], llm_client: LLMClient) -
         "injected": {"correct": 0, "total": 0, "confusion": defaultdict(int)},
         "natural": {"correct": 0, "total": 0, "confusion": defaultdict(int)},
         "by_fault_type": defaultdict(lambda: {"correct": 0, "total": 0}),
-        "label_vs_fault_step": {"agree": 0, "total": 0},
         "baselines": {
             "first_step": {"correct": 0, "total": 0},
             "second_step": {"correct": 0, "total": 0},
@@ -73,11 +77,6 @@ def evaluate_predictions(records: List[Dict[str, Any]], llm_client: LLMClient) -
         kind = "injected" if rec["fault_step"] is not None else "natural"
         true_step = rec["true_root_cause_step"]
         ftype = rec["failure_type"]
-
-        if kind == "injected":
-            stats["label_vs_fault_step"]["total"] += 1
-            if true_step == rec["fault_step"]:
-                stats["label_vs_fault_step"]["agree"] += 1
 
         # Input rule: pass only task, budget, and recorded steps
         pred = check_root_cause(rec["task"], rec["budget"], rec["steps"], llm_client=llm_client)
@@ -124,6 +123,7 @@ def main() -> None:
     llm_client = LLMClient()
     stats = evaluate_predictions(records, llm_client)
 
+    print("True steps: injected runs use runs.fault_step; natural runs use failure_labels\n")
     for kind in ("injected", "natural"):
         c, t = stats[kind]["correct"], stats[kind]["total"]
         acc = (c / t * 100) if t else 0.0
@@ -133,10 +133,6 @@ def main() -> None:
     for ftype, d in sorted(stats["by_fault_type"].items()):
         acc = (d["correct"] / d["total"] * 100) if d["total"] else 0.0
         print(f"  {ftype}: {d['correct']}/{d['total']} ({acc:.1f}%)")
-
-    agree = stats["label_vs_fault_step"]["agree"]
-    total_inj = stats["label_vs_fault_step"]["total"]
-    print(f"\nLabel agreement with true fault_step on injected runs: {agree}/{total_inj}")
 
     print("\nBaselines:")
     for bname, d in stats["baselines"].items():

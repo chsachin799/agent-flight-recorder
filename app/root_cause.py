@@ -46,6 +46,21 @@ def _extract_int_from_text(text: str) -> Optional[int]:
     return None
 
 
+def _extract_total_from_llm_response(resp: Any) -> Optional[int]:
+    """Extract recomputed total_cost only from an explicit total_cost field (or JSON in summary/content)."""
+    if not isinstance(resp, dict):
+        return None
+    if resp.get("total_cost") is not None:
+        return int(round(float(resp["total_cost"])))
+    for key in ("summary", "content"):
+        val = resp.get(key)
+        if isinstance(val, str) and val.strip():
+            parsed = _parse_json_field(val)
+            if isinstance(parsed, dict) and parsed.get("total_cost") is not None:
+                return int(round(float(parsed["total_cost"])))
+    return None
+
+
 def check_root_cause(
     task: str,
     budget: int,
@@ -102,9 +117,14 @@ def check_root_cause(
             tools=[],
             no_cache=True,
         )
-        content = resp.get("content") or ""
-        recomputed = _extract_int_from_text(content)
-        if recomputed is not None and recomputed != agent_total:
+        recomputed = _extract_total_from_llm_response(resp)
+        if recomputed is None:
+            return {
+                "root_cause_step": "parse_error",
+                "method": "parse_error",
+                "reason": "Could not parse total_cost from LLM recompute response",
+            }
+        if recomputed != agent_total:
             final_step = ordered[-1]["step_index"]
             return {
                 "root_cause_step": final_step,

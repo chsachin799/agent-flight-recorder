@@ -88,3 +88,72 @@ def test_baselines_and_task_split() -> None:
     train_t, eval_t = split_tasks(["t1", "t1", "t2", "t3", "t4"], test_ratio=0.5, seed=42)
     assert train_t.isdisjoint(eval_t)
     assert train_t | eval_t == {"t1", "t2", "t3", "t4"}
+
+
+def test_evaluate_uses_fault_step_for_injected_and_labels_for_natural(tmp_path) -> None:
+    import sqlite3
+    from app.db import init_db
+    from evaluate import evaluate_predictions, load_labeled_failures
+
+    db_path = str(tmp_path / "eval_test.db")
+    init_db(db_path)
+    conn = sqlite3.connect(db_path)
+    # Injected failed run without failure_labels row
+    conn.execute(
+        "INSERT INTO runs (id, task, budget, success, fault_step, status, excluded) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("r_inj", "task A", 1000, 0, 1, "failed", 0),
+    )
+    conn.execute(
+        "INSERT INTO steps (run_id, step_index, llm_input_json, llm_output_json, tool_name, tool_args_json, tool_result_json, state_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("r_inj", 1, "{}", "{}", "calculator", json.dumps({"expression": "1+1"}), json.dumps({"expression": "1+1", "result": 99}), "{}"),
+    )
+    # Natural failed run with failure_labels row
+    conn.execute(
+        "INSERT INTO runs (id, task, budget, success, fault_step, status, excluded) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("r_nat", "task B", 1000, 0, None, "failed", 0),
+    )
+    conn.execute(
+        "INSERT INTO steps (run_id, step_index, llm_input_json, llm_output_json, tool_name, tool_args_json, tool_result_json, state_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("r_nat", 3, "{}", json.dumps({"total_cost": 500}), None, None, None, "{}"),
+    )
+    conn.execute(
+        "INSERT INTO failure_labels (run_id, failure_source, true_root_cause_step, failure_type, notes) VALUES (?, ?, ?, ?, ?)",
+        ("r_nat", "natural", 3, "bad_math", "AI-assisted label, checked from recorded steps"),
+    )
+    conn.commit()
+    conn.close()
+
+    records = load_labeled_failures(db_path)
+    assert len(records) == 2
+    stats = evaluate_predictions(records, _FakeLLM(reply_total=100))
+    assert "label_vs_fault_step" not in stats
+    assert stats["injected"]["correct"] == 1
+    assert stats["natural"]["correct"] == 1
+
+
+def test_groq_gemini_and_free_text_numbers_parse_error() -> None:
+    class _ShapeLLM:
+        def __init__(self, resp):
+            self.resp = resp
+        def chat(self, messages, tools=None, no_cache=False):
+            return self.resp
+
+    steps = [
+        {"step_index": 0, "tool_name": "calculator", "tool_args_json": json.dumps({"expression": "100 + 50"}), "tool_result_json": json.dumps({"expression": "100 + 50", "result": 150}), "llm_output_json": "{}"},
+        {"step_index": 1, "tool_name": None, "tool_args_json": None, "tool_result_json": None, "llm_output_json": json.dumps({"total_cost": 999})},
+    ]
+
+    # Gemini shape: {"total_cost": 150}
+    res_gemini = check_root_cause("Plan catering", 1000, steps, llm_client=_ShapeLLM({"total_cost": 150}))
+    assert res_gemini["root_cause_step"] == 1
+    assert res_gemini["method"] == "llm_recompute"
+
+    # Groq shape: {"thought": "", "action": "final_answer", "summary": "{\"total_cost\": 150}"}
+    res_groq = check_root_cause("Plan catering", 1000, steps, llm_client=_ShapeLLM({"thought": "", "action": "final_answer", "summary": json.dumps({"total_cost": 150})}))
+    assert res_groq["root_cause_step"] == 1
+    assert res_groq["method"] == "llm_recompute"
+
+    # Free-text summary with several numbers (no explicit total_cost) -> parse_error
+    res_free = check_root_cause("Plan catering", 1000, steps, llm_client=_ShapeLLM({"thought": "", "action": "final_answer", "summary": "200 guests at 500 = 100000, minus 15% = 85000"}))
+    assert res_free["root_cause_step"] == "parse_error"
+    assert res_free["method"] == "parse_error"
