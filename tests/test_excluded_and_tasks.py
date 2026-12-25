@@ -139,3 +139,74 @@ def test_fault_had_no_effect_excluded(tmp_path: Path, monkeypatch: pytest.Monkey
     assert rows[0]["excluded"] == 1
     assert rows[0]["excluded_reason"] == "fault had no effect"
     assert list_runs(db_path, include_excluded=False) == []
+
+
+def test_harder_tasks_31_to_40_expected_costs() -> None:
+    expected_by_id = {
+        31: 162540,
+        32: 177520,
+        33: 110200,
+        34: 143100,
+        35: 132600,
+        36: 126840,
+        37: 153431,
+        38: 118642,
+        39: 172280,
+        40: 127339,
+    }
+    tasks_by_id = {t["id"]: t for t in TASK_SUITE}
+    for tid, expected_cost in expected_by_id.items():
+        res = compute_task_expected(tasks_by_id[tid])
+        assert res["cannot_be_done"] is False
+        assert res["expected_cost"] == expected_cost
+
+
+def test_cleaned_dataset_invariants() -> None:
+    db_path = "flight_recorder.db"
+    rows = list_runs(db_path, include_excluded=False)
+    suite_tasks = {t["task"] for t in TASK_SUITE}
+    cannot_be_done_tasks = {t["task"] for t in TASK_SUITE if t["id"] in (26, 27, 28, 29, 30)}
+
+    for r in rows:
+        assert r["task"] in suite_tasks, f"Non-benchmark task not excluded: {r['id']}"
+        if r["fault_step"] is not None:
+            assert r["task"] not in cannot_be_done_tasks, f"Fault run on cannot_be_done task not excluded: {r['id']}"
+            assert r["success"] != 1, f"Fault run with success=1 not excluded: {r['id']}"
+
+    all_rows = list_runs(db_path, include_excluded=True)
+    for r in all_rows:
+        if r["excluded"]:
+            assert r["excluded_reason"], f"Excluded run missing reason: {r['id']}"
+
+
+def test_run_batch_cli_tasks_and_mode_filters(tmp_path, monkeypatch) -> None:
+    import sys
+    import run_batch
+    from types import SimpleNamespace
+
+    assert run_batch.parse_task_ids("31-33,35") == {31, 32, 33, 35}
+
+    db_path = str(tmp_path / "batch_test.db")
+    init_db(db_path)
+    monkeypatch.setattr(run_batch, "get_settings", lambda: SimpleNamespace(db_path=db_path))
+
+    calls = []
+
+    def fake_run_one_trial(spec, fault_step, fault_type, db_path):
+        calls.append((spec["id"], fault_step))
+        return "r_fake"
+
+    monkeypatch.setattr(run_batch, "run_one_trial", fake_run_one_trial)
+    monkeypatch.setattr(run_batch.time, "sleep", lambda _: None)
+
+    # --tasks 31-32 --natural-only --natural-repeats 2
+    monkeypatch.setattr(sys, "argv", ["run_batch.py", "--tasks", "31-32", "--natural-only", "--natural-repeats", "2", "--delay", "0"])
+    run_batch.main()
+    assert calls == [(31, None), (31, None), (32, None), (32, None)]
+
+    # --tasks 31-32 --fault-only
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", ["run_batch.py", "--tasks", "31-32", "--fault-only", "--delay", "0"])
+    run_batch.main()
+    assert len(calls) == 2
+    assert all(tid in (31, 32) and fs is not None for tid, fs in calls)

@@ -11,7 +11,7 @@ from run_batch import count_completed_runs
 
 
 def test_task_suite_has_30_tasks_and_computes_ground_truth() -> None:
-    assert len(TASK_SUITE) == 30
+    assert len(TASK_SUITE) == 40
     for spec in TASK_SUITE:
         res = compute_task_expected(spec)
         if spec.get("cannot_be_done"):

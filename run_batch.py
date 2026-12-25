@@ -144,11 +144,30 @@ def run_one_trial(
     return res["run_id"]
 
 
+def parse_task_ids(tasks_arg: str) -> set[int]:
+    """Parse a task ID specification like '31-40' or '1,3,5-8' into a set of ints."""
+    ids: set[int] = set()
+    for part in tasks_arg.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            start_s, end_s = part.split("-", 1)
+            ids.update(range(int(start_s), int(end_s) + 1))
+        else:
+            ids.add(int(part))
+    return ids
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Batch runner: 3 natural runs + deterministic fault run per task.")
     parser.add_argument("--delay", type=float, default=1.5, help="Seconds to sleep between runs (rate limit)")
     parser.add_argument("--limit", type=int, default=30, help="Max tasks to run from TASK_SUITE")
     parser.add_argument("--natural-repeats", type=int, default=3, help="Natural runs per task (default: 3)")
+    parser.add_argument("--tasks", type=str, default=None, help="Task IDs to run (e.g. '31-40' or '1,5,10-12')")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--natural-only", action="store_true", help="Run only natural runs")
+    mode_group.add_argument("--fault-only", action="store_true", help="Run only fault runs")
     args = parser.parse_args()
 
     cfg = get_settings()
@@ -157,34 +176,42 @@ def main() -> None:
     if stale:
         print(f"Marked {stale} stale 'running' run(s) as 'failed'.")
 
-    try:
-        for spec in TASK_SUITE[: args.limit]:
-            done_natural = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], None)
-            for trial in range(done_natural + 1, args.natural_repeats + 1):
-                print(f"[NATURAL] Task {spec['id']} ({trial}/{args.natural_repeats})...")
-                try:
-                    run_one_trial(spec, fault_step=None, fault_type=None, db_path=cfg.db_path)
-                except RateLimitTooLongError as exc:
-                    print(f"Stopping batch: wait {int(exc.retry_after)}s (>120s) and resume later.")
-                    return
-                except Exception as exc:
-                    print(f"  -> CRASHED (will retry on resume): {exc}")
-                time.sleep(args.delay)
+    if args.tasks is not None:
+        target_ids = parse_task_ids(args.tasks)
+        selected_tasks = [spec for spec in TASK_SUITE if spec["id"] in target_ids]
+    else:
+        selected_tasks = TASK_SUITE[: args.limit]
 
-            fault_cfg = choose_fault_for_task(spec)
-            if fault_cfg is not None:
-                fault_step, fault_type = fault_cfg
-                done_fault = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], fault_step)
-                if done_fault == 0 and not is_fault_skipped(cfg.db_path, int(spec["id"]), fault_step, fault_type):
-                    print(f"[FAULT] Task {spec['id']} (fault_step={fault_step}, fault_type={fault_type})...")
+    try:
+        for spec in selected_tasks:
+            if not args.fault_only:
+                done_natural = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], None)
+                for trial in range(done_natural + 1, args.natural_repeats + 1):
+                    print(f"[NATURAL] Task {spec['id']} ({trial}/{args.natural_repeats})...")
                     try:
-                        run_one_trial(spec, fault_step=fault_step, fault_type=fault_type, db_path=cfg.db_path)
+                        run_one_trial(spec, fault_step=None, fault_type=None, db_path=cfg.db_path)
                     except RateLimitTooLongError as exc:
                         print(f"Stopping batch: wait {int(exc.retry_after)}s (>120s) and resume later.")
                         return
                     except Exception as exc:
                         print(f"  -> CRASHED (will retry on resume): {exc}")
                     time.sleep(args.delay)
+
+            if not args.natural_only:
+                fault_cfg = choose_fault_for_task(spec)
+                if fault_cfg is not None:
+                    fault_step, fault_type = fault_cfg
+                    done_fault = count_completed_runs(cfg.db_path, spec["task"], spec["budget"], fault_step)
+                    if done_fault == 0 and not is_fault_skipped(cfg.db_path, int(spec["id"]), fault_step, fault_type):
+                        print(f"[FAULT] Task {spec['id']} (fault_step={fault_step}, fault_type={fault_type})...")
+                        try:
+                            run_one_trial(spec, fault_step=fault_step, fault_type=fault_type, db_path=cfg.db_path)
+                        except RateLimitTooLongError as exc:
+                            print(f"Stopping batch: wait {int(exc.retry_after)}s (>120s) and resume later.")
+                            return
+                        except Exception as exc:
+                            print(f"  -> CRASHED (will retry on resume): {exc}")
+                        time.sleep(args.delay)
     except KeyboardInterrupt:
         mark_stale_running_as_failed(cfg.db_path)
         print("\nInterrupted (Ctrl+C). Marked any running runs as failed. Resume anytime.")
