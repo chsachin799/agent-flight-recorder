@@ -210,3 +210,23 @@ def test_run_batch_cli_tasks_and_mode_filters(tmp_path, monkeypatch) -> None:
     run_batch.main()
     assert len(calls) == 2
     assert all(tid in (31, 32) and fs is not None for tid, fs in calls)
+
+
+def test_label_failures_ui_has_no_failure_source_dropdown_and_db_consistent() -> None:
+    import pathlib
+    import sqlite3
+
+    ui_src = pathlib.Path("ui/streamlit_app.py").read_text(encoding="utf-8")
+    assert '"Failure Source"' not in ui_src
+
+    conn = sqlite3.connect("flight_recorder.db")
+    mismatches = conn.execute(
+        """
+        SELECT fl.run_id, fl.failure_source, r.fault_step
+        FROM failure_labels fl
+        JOIN runs r ON r.id = fl.run_id
+        WHERE fl.failure_source != CASE WHEN r.fault_step IS NOT NULL THEN 'injected' ELSE 'natural' END
+        """
+    ).fetchall()
+    conn.close()
+    assert mismatches == []

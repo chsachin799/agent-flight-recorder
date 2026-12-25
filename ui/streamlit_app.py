@@ -71,12 +71,12 @@ if page == "Label Failures":
 
         prev = existing_labels.get(fail_run["id"], {})
         with st.form("label_form"):
-            source = st.selectbox("Failure Source", ["natural", "injected"], index=0 if prev.get("failure_source", "natural") == "natural" else 1)
             max_s = max(1, len(fail_run["steps"]))
             root_step = st.number_input("True Root Cause Step", min_value=1, max_value=max_s, value=int(prev.get("true_root_cause_step", 1)))
             ftype = st.selectbox("Failure Type", ["wrong_tool_value", "bad_math", "hallucinated_arg", "wrong_verdict", "other"])
             notes = st.text_input("Notes", value=prev.get("notes", ""))
             if st.form_submit_button("Save Label"):
+                source = "injected" if fail_run.get("fault_step") is not None else "natural"
                 save_failure_label(db_path, fail_run["id"], source, int(root_step), ftype, notes)
                 st.success(f"Saved label for `{fail_run['id']}`!")
     st.stop()
