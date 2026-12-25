@@ -230,3 +230,27 @@ def test_label_failures_ui_has_no_failure_source_dropdown_and_db_consistent() ->
     ).fetchall()
     conn.close()
     assert mismatches == []
+
+
+def test_sample_db_has_4_runs_no_cache_and_no_api_keys() -> None:
+    import pathlib
+    import sqlite3
+
+    sample_path = pathlib.Path("data/sample_flight_recorder.db")
+    assert sample_path.exists()
+    raw = sample_path.read_bytes()
+    for pat in (b"gsk_", b"AIza", b"LLM_API_KEY"):
+        assert pat not in raw
+
+    conn = sqlite3.connect(str(sample_path))
+    assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 5
+    assert conn.execute("SELECT COUNT(*) FROM response_cache").fetchone()[0] == 0
+    conn.close()
+
+
+def test_sample_db_replayed_runs_have_visible_parents() -> None:
+    visible = list_runs("data/sample_flight_recorder.db", include_excluded=False)
+    visible_ids = {r["id"] for r in visible}
+    for r in visible:
+        if r["parent_run_id"] is not None:
+            assert r["parent_run_id"] in visible_ids, f"Missing/excluded parent {r['parent_run_id']} for replay {r['id']}"

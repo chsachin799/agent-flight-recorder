@@ -1,5 +1,6 @@
 .env
 *.db
+!data/sample_flight_recorder.db
 __pycache__/
 *.pyc
 .pytest_cache/

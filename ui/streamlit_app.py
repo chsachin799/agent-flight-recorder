@@ -17,7 +17,8 @@ st.set_page_config(page_title="Agent Flight Recorder", layout="wide")
 st.title("Agent Flight Recorder")
 
 cfg = get_settings()
-db_path = cfg.db_path
+import os
+db_path = cfg.db_path if os.path.exists(cfg.db_path) else "data/sample_flight_recorder.db"
 
 runs = list_runs(db_path)
 if not runs:
@@ -149,6 +150,9 @@ else:
                 if orig_obj.get(k) != edited_obj.get(k)
             ]
             detected_field = ", ".join(sorted(changed_keys)) if changed_keys else None
+            if not cfg.llm_api_key:
+                st.error("Replay requires LLM_API_KEY to be configured in .env or environment variables.")
+                st.stop()
             new_run = replay_run(
                 db_path=db_path,
                 parent_run_id=run["id"],
