@@ -1,166 +1,277 @@
 import json
+import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import streamlit as st
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.config import get_settings
-from app.recorder import get_run, list_failure_labels, list_runs, replay_run, save_failure_label
-
+from app.recorder import get_run, list_runs, replay_run
 
 st.set_page_config(page_title="Agent Flight Recorder", layout="wide")
-st.title("Agent Flight Recorder")
 
 cfg = get_settings()
-import os
 db_path = cfg.db_path if os.path.exists(cfg.db_path) else "data/sample_flight_recorder.db"
 
-runs = list_runs(db_path)
+EXAMPLE_REPLAY_ID = "21e50825c151"
+
+
+def _fmt_inr(amount: Optional[int]) -> str:
+    if amount is None:
+        return "N/A"
+    s = str(abs(int(amount)))
+    if len(s) <= 3:
+        res = s
+    else:
+        res = s[-3:]
+        s = s[:-3]
+        while len(s) > 2:
+            res = s[-2:] + "," + res
+            s = s[:-2]
+        res = s + "," + res
+    return f"-₹{res}" if amount < 0 else f"₹{res}"
+
+
+def _short_task_name(task: str, max_len: int = 44) -> str:
+    t = task.strip()
+    return t if len(t) <= max_len else t[: max_len - 1].rstrip() + "…"
+
+
+def _step_title(step: Dict[str, Any]) -> str:
+    tool = step.get("tool_name")
+    if tool == "read_guest_list":
+        return "Read guest list"
+    if tool == "get_caterer_rate":
+        return "Get caterer rate"
+    if tool == "calculator":
+        return "Calculate total"
+    return "Final answer"
+
+
+def _step_summary(step: Dict[str, Any]) -> str:
+    tool = step.get("tool_name")
+    res = step.get("tool_result") or {}
+    if tool == "read_guest_list" and isinstance(res, dict):
+        return f"{res.get('total_guests', '?')} guests ({res.get('veg', '?')} veg, {res.get('non_veg', '?')} non-veg)"
+    if tool == "get_caterer_rate" and isinstance(res, dict):
+        return f"{res.get('caterer', '')}: veg {_fmt_inr(res.get('veg_rate'))}, non-veg {_fmt_inr(res.get('non_veg_rate'))}"
+    if tool == "calculator" and isinstance(res, dict):
+        return f"{res.get('expression', '')} = {res.get('result', '')}"
+    out = step.get("llm_output") or {}
+    if isinstance(out, dict) and out.get("total_cost") is not None:
+        return f"Final total: {_fmt_inr(out.get('total_cost'))}"
+    return "Completed step"
+
+
+def _diff_summary(parent: Dict[str, Any], child: Dict[str, Any]) -> Optional[str]:
+    step_idx = child.get("replayed_from_step")
+    if step_idx is None:
+        return None
+    p_step = next((s for s in parent.get("steps", []) if s["step_index"] == step_idx), None)
+    c_step = next((s for s in child.get("steps", []) if s["step_index"] == step_idx), None)
+    if not p_step or not c_step:
+        return f"Replayed from Step {step_idx}"
+    p_res = p_step.get("tool_result") or {}
+    c_res = c_step.get("tool_result") or {}
+    if isinstance(p_res, dict) and isinstance(c_res, dict):
+        for k in c_res:
+            if p_res.get(k) != c_res.get(k):
+                label = k.replace("_", " ")
+                old_v = _fmt_inr(p_res[k]) if isinstance(p_res.get(k), (int, float)) else p_res.get(k)
+                new_v = _fmt_inr(c_res[k]) if isinstance(c_res.get(k), (int, float)) else c_res.get(k)
+                return f"Step {step_idx}: {label} changed from {old_v} to {new_v}"
+    return f"Replayed from Step {step_idx}"
+
+
+def _render_timeline(run: Dict[str, Any], changed_step: Optional[int] = None) -> None:
+    for s in run.get("steps", []):
+        idx = s["step_index"]
+        title = _step_title(s)
+        summary = _step_summary(s)
+        is_changed = changed_step is not None and idx == changed_step
+        is_fault = bool(s.get("injected_fault"))
+
+        cols = st.columns([2.6, 4.8, 1.6])
+        cols[0].markdown(f"**{idx}. {title}**")
+        cols[1].write(summary)
+        if is_changed:
+            cols[2].markdown(":green[**Changed**]")
+        elif is_fault:
+            cols[2].markdown(":red[**Fault**]")
+        else:
+            cols[2].markdown("OK")
+
+        if is_fault:
+            st.caption("Fault injected at this step (simulated tool error).")
+
+        with st.expander(f"Technical details (Step {idx})", expanded=False):
+            st.json(
+                {
+                    "llm_output": s.get("llm_output"),
+                    "tool_name": s.get("tool_name"),
+                    "tool_args": s.get("tool_args"),
+                    "tool_result": s.get("tool_result"),
+                }
+            )
+
+
+def _render_results_page() -> None:
+    st.header("Evaluation Results")
+    st.write("Evaluated with `openai/gpt-oss-20b` on Groq across 40 wedding-catering tasks.")
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.metric("Natural runs (40 × 3)", "112 / 120 passed")
+        st.caption("8 failed (tasks 9, 33, 37)")
+    with c2:
+        st.metric("Checker: Injected", "36 / 36")
+        st.caption("100%")
+    with c3:
+        st.metric("Checker: Natural", "3 / 8")
+        st.caption("39 / 44 total")
+
+    st.subheader("Baselines (44 failed runs)")
+    b1, b2, b3, b4 = st.columns(4)
+    b1.metric("First step", "15 / 44")
+    b2.metric("Second step", "22 / 44")
+    with b3:
+        st.metric("Last step", "9 / 44")
+        st.caption("8 / 8 on natural")
+    b4.metric("Random", "12 / 44")
+
+    st.subheader("Limitations")
+    st.markdown(
+        """
+- **Injected faults are only in tool results:** The checker re-runs the same deterministic tools, so 36/36 on injected failures is expected by design.
+- **Natural failures:** On the 8 natural failures, the checker (3/8) scores lower than the simple last-step baseline (8/8).
+- **Wrong tool arguments:** The checker only re-runs recorded tool calls with their recorded arguments, so wrong arguments are not caught.
+- **Small benchmark:** The 8 natural failures come from only 3 tasks in one wedding-catering domain, and natural labels were AI-assisted.
+- **False alarms not measured:** False-positive rates on successful runs were not measured.
+- **Gemini support:** Tested only with mocks.
+"""
+    )
+
+
+# Sidebar navigation and run selector (no IDs, no labeling page)
+runs = list_runs(db_path, include_excluded=False)
+page = st.sidebar.radio("View", ["Explorer", "Results"])
+
+if page == "Results":
+    _render_results_page()
+    st.stop()
+
 if not runs:
-    st.info("No runs recorded yet. Run `python run_demo.py --fault-step 2` first to populate the database.")
+    st.warning("No runs found in the database.")
     st.stop()
 
+if "selected_run_id" not in st.session_state:
+    st.session_state["selected_run_id"] = None
 
-def _success_badge(run: Dict[str, Any]) -> str:
-    if run["status"] == "failed":
-        return "❌ CRASHED"
-    return "✅ SUCCESS" if run.get("success") else "❌ FAILED"
+run_labels: Dict[str, str] = {}
+for r in runs:
+    status_word = "Passed" if r.get("success") else "Failed"
+    suffix = " (Replay)" if r.get("parent_run_id") else ""
+    run_labels[r["id"]] = f"{_short_task_name(r['task'])} — {status_word}{suffix}"
 
+placeholder = "— Choose a run —"
+options = [placeholder] + list(run_labels.values())
+label_to_id = {v: k for k, v in run_labels.items()}
+current_id = st.session_state["selected_run_id"]
+current_idx = 0
+if current_id and current_id in run_labels:
+    current_idx = options.index(run_labels[current_id])
 
-def _render_step(step: Dict[str, Any], highlight_field: Optional[str] = None, hide_fault_info: bool = False) -> None:
-    cache_label = "CACHED" if step.get("state", {}).get("cache_hit") else "LIVE"
-    fault_label = "" if hide_fault_info else (" | ⚠️ FAULT INJECTED" if step.get("injected_fault") else "")
-    header = f"Step {step['step_index']} — [{cache_label}]{fault_label}"
+selected_label = st.sidebar.selectbox("Select a run", options=options, index=current_idx)
+st.session_state["selected_run_id"] = None if selected_label == placeholder else label_to_id[selected_label]
 
-    with st.expander(header, expanded=True):
-        st.caption("LLM Decision")
-        st.json(step["llm_output"])
-        if step.get("tool_name"):
-            st.caption(f"Tool Call: `{step['tool_name']}`")
-            st.json({"args": step.get("tool_args"), "result": step.get("tool_result")})
-            if highlight_field and step.get("tool_result") and highlight_field in step["tool_result"]:
-                st.success(f"Edited field `{highlight_field}` → `{step['tool_result'][highlight_field]}`")
+# Home header
+st.title("Agent Flight Recorder")
+st.write(
+    "Record every step an AI agent takes, compare failed runs against fixed replays, and see which step caused the failure."
+)
 
+if any(r["id"] == EXAMPLE_REPLAY_ID for r in runs):
+    st.button(
+        "See an example failure",
+        type="primary",
+        on_click=lambda: st.session_state.__setitem__("selected_run_id", EXAMPLE_REPLAY_ID),
+    )
 
-page = st.sidebar.radio("Page", ["Timeline & Replay", "Label Failures"])
-
-if page == "Label Failures":
-    st.subheader("Manual Failure Labeling (Injected Fault Info Hidden)")
-    failed_runs = [
-        r for r in runs if r["status"] == "completed" and not r.get("success") and not r.get("excluded")
-    ]
-    if not failed_runs:
-        st.info("No failed runs to label.")
-        st.stop()
-
-    existing_labels = list_failure_labels(db_path)
-    label_options = {
-        f"{r['id']} | {'🏷️ LABELED' if r['id'] in existing_labels else 'UNLABELED'} | {r['task'][:40]}": r["id"]
-        for r in failed_runs
-    }
-    chosen_fail_label = st.selectbox("Select Failed Run", list(label_options.keys()))
-    fail_run = get_run(db_path, label_options[chosen_fail_label])
-    if fail_run:
-        st.write(f"**Task:** {fail_run['task']} | **Budget:** ₹{fail_run['budget']} | **Actual:** ₹{fail_run['actual_cost']}")
-        for s in fail_run["steps"]:
-            _render_step(s, hide_fault_info=True)
-
-        prev = existing_labels.get(fail_run["id"], {})
-        with st.form("label_form"):
-            max_s = max(1, len(fail_run["steps"]))
-            root_step = st.number_input("True Root Cause Step", min_value=1, max_value=max_s, value=int(prev.get("true_root_cause_step", 1)))
-            ftype = st.selectbox("Failure Type", ["wrong_tool_value", "bad_math", "hallucinated_arg", "wrong_verdict", "other"])
-            notes = st.text_input("Notes", value=prev.get("notes", ""))
-            if st.form_submit_button("Save Label"):
-                source = "injected" if fail_run.get("fault_step") is not None else "natural"
-                save_failure_label(db_path, fail_run["id"], source, int(root_step), ftype, notes)
-                st.success(f"Saved label for `{fail_run['id']}`!")
+if not st.session_state["selected_run_id"]:
+    st.subheader("How it works")
+    st.markdown(
+        """
+1. **Record:** Every LLM output, tool call, and tool result is saved step by step.
+2. **Replay:** Edit a single step's tool result and re-run from that point without mutating the original run.
+3. **Check:** Automatically pinpoint which step caused a failure.
+"""
+    )
     st.stop()
 
-# Sidebar: Run selector
-run_options = {
-    f"{r['id']} | {_success_badge(r)} | ₹{r.get('actual_cost') or '-'} / ₹{r['budget']}": r["id"]
-    for r in runs
-}
-selected_label = st.sidebar.selectbox("Select Run", list(run_options.keys()))
-selected_run_id = run_options[selected_label]
-run = get_run(db_path, selected_run_id)
-
-if run is None:
+run = get_run(db_path, st.session_state["selected_run_id"])
+if not run:
     st.error("Run not found.")
     st.stop()
 
-# Run summary header
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Status", _success_badge(run))
-col2.metric("Actual Cost", f"₹{run['actual_cost']}" if run["actual_cost"] is not None else "N/A")
-col3.metric("Expected Cost", f"₹{run['expected_cost']}" if run["expected_cost"] is not None else "N/A")
-col4.metric("Budget", f"₹{run['budget']}")
+parent = get_run(db_path, run["parent_run_id"]) if run.get("parent_run_id") else None
 
-# Side-by-side comparison if this run is a replay
-if run.get("parent_run_id"):
-    parent = get_run(db_path, run["parent_run_id"])
-    if parent:
-        st.subheader(
-            f"Comparison: Original (`{parent['id']}`) vs Replayed (`{run['id']}` from Step {run['replayed_from_step']})"
-        )
-        left, right = st.columns(2)
-        with left:
-            st.markdown(f"**Original Run** — {_success_badge(parent)} (₹{parent['actual_cost']})")
-            for s in parent["steps"]:
-                _render_step(s)
-        with right:
-            st.markdown(f"**Replayed Run** — {_success_badge(run)} (₹{run['actual_cost']})")
-            for s in run["steps"]:
-                hl = run.get("edited_field") if s["step_index"] == run.get("edited_step") else None
-                _render_step(s, highlight_field=hl)
+if parent:
+    c1, c2 = st.columns(2)
+    with c1:
+        orig_status = "Passed" if parent.get("success") else "Failed"
+        st.metric("Original", f"{orig_status} {_fmt_inr(parent.get('actual_cost'))}")
+    with c2:
+        fix_status = "Passed" if run.get("success") else "Failed"
+        st.metric("Fixed", f"{fix_status} {_fmt_inr(run.get('actual_cost'))}")
+        st.caption(f"Budget {_fmt_inr(run.get('budget'))}")
+
+    diff_line = _diff_summary(parent, run)
+    if diff_line:
+        st.info(diff_line)
+
+    t1, t2 = st.columns(2)
+    with t1:
+        st.subheader("Original")
+        _render_timeline(parent)
+    with t2:
+        st.subheader("Fixed")
+        _render_timeline(run, changed_step=run.get("replayed_from_step"))
 else:
-    st.subheader(f"Timeline for `{run['id']}`")
-    for s in run["steps"]:
-        _render_step(s)
+    status_word = "Passed" if run.get("success") else "Failed"
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Status", status_word)
+    c2.metric("Actual Cost", _fmt_inr(run.get("actual_cost")))
+    c3.metric("Budget", _fmt_inr(run.get("budget")))
 
-# Edit & Replay section
-st.divider()
-st.subheader("Edit Step & Replay")
-tool_steps = [s for s in run["steps"] if s.get("tool_name")]
-if not tool_steps:
-    st.info("No tool steps available to replay.")
-else:
-    step_choices = {f"Step {s['step_index']}: {s['tool_name']}": s for s in tool_steps}
-    chosen_label = st.selectbox("Select step to edit & replay from", list(step_choices.keys()))
-    chosen_step = step_choices[chosen_label]
+    st.subheader("Step Timeline")
+    _render_timeline(run)
 
-    edited_json_str = st.text_area(
-        "Edited tool_result (JSON)",
-        value=json.dumps(chosen_step["tool_result"], indent=2),
-        height=150,
-    )
-
-    if st.button("Replay from this step", type="primary"):
-        try:
-            edited_obj = json.loads(edited_json_str)
-            orig_obj = chosen_step.get("tool_result") or {}
-            changed_keys = [
-                k for k in set(orig_obj.keys()) | set(edited_obj.keys())
-                if orig_obj.get(k) != edited_obj.get(k)
-            ]
-            detected_field = ", ".join(sorted(changed_keys)) if changed_keys else None
-            if not cfg.llm_api_key:
-                st.error("Replay requires LLM_API_KEY to be configured in .env or environment variables.")
-                st.stop()
-            new_run = replay_run(
-                db_path=db_path,
-                parent_run_id=run["id"],
-                from_step=chosen_step["step_index"],
-                edited_tool_result=edited_obj,
-                edited_field=detected_field,
+with st.expander("Replay & Edit", expanded=False):
+    if not cfg.llm_api_key:
+        st.info("View-only demo: set `LLM_API_KEY` in `.env` to run live replays.")
+    else:
+        step_indices = [s["step_index"] for s in run.get("steps", [])]
+        if step_indices:
+            default_step = run.get("replayed_from_step") or run.get("fault_step")
+            default_idx = step_indices.index(default_step) if default_step in step_indices else 0
+            from_step = st.selectbox("Replay from step", step_indices, index=default_idx)
+            target = next(s for s in run["steps"] if s["step_index"] == from_step)
+            edited_raw = st.text_area(
+                "Edit tool_result (JSON)",
+                value=json.dumps(target.get("tool_result") or {}, indent=2),
+                height=140,
             )
-            st.success(f"Replayed! New run_id: `{new_run['id']}` — Refresh or select it in the sidebar.")
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Replay failed: {exc}")
+            if st.button("Run Replay"):
+                edited_obj = json.loads(edited_raw) if edited_raw.strip() else None
+                new_run = replay_run(
+                    db_path,
+                    run["id"],
+                    from_step=from_step,
+                    edited_tool_result=edited_obj,
+                    edited_field="tool_result" if edited_obj is not None else None,
+                )
+                st.session_state["selected_run_id"] = new_run["id"]
+                st.rerun()

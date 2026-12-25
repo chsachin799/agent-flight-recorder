@@ -254,3 +254,31 @@ def test_sample_db_replayed_runs_have_visible_parents() -> None:
     for r in visible:
         if r["parent_run_id"] is not None:
             assert r["parent_run_id"] in visible_ids, f"Missing/excluded parent {r['parent_run_id']} for replay {r['id']}"
+
+
+def test_streamlit_app_smoke_with_sample_db(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from streamlit.testing.v1 import AppTest
+    import app.config as cfg_mod
+
+    monkeypatch.setattr(
+        cfg_mod,
+        "get_settings",
+        lambda: SimpleNamespace(db_path="nonexistent_local.db", llm_api_key=""),
+    )
+    at = AppTest.from_file("ui/streamlit_app.py", default_timeout=15).run()
+    assert not at.exception
+
+    # Click "See an example failure"
+    btn = next(b for b in at.button if b.label == "See an example failure")
+    btn.click().run(timeout=15)
+    assert not at.exception
+
+    metric_vals = [m.value for m in at.metric]
+    assert any("₹1,82,000" in v for v in metric_vals)
+    assert any("₹1,46,000" in v for v in metric_vals)
+    assert any("Step 2: veg rate changed from ₹950 to ₹650" in i.value for i in at.info)
+
+    # Open Results page
+    at.sidebar.radio[0].set_value("Results").run(timeout=15)
+    assert not at.exception
