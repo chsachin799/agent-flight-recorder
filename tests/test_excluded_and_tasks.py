@@ -284,3 +284,17 @@ def test_streamlit_app_smoke_with_sample_db(monkeypatch) -> None:
     # Open Results page
     at.sidebar.radio[0].set_value("Results").run(timeout=15)
     assert not at.exception
+
+
+def test_run_held_out_score_run_result() -> None:
+    from run_held_out import score_run_result
+
+    spec = {"id": 41, "budget": 130000}
+    expected = {"expected_cost": 128100, "cannot_be_done": False}
+    assert score_run_result({"actual_cost": 128100, "actual_within_budget": True}, spec, expected) is True
+    assert score_run_result({"actual_cost": 128000, "actual_within_budget": True}, spec, expected) is False
+
+    spec_cbd = {"id": 57, "budget": 150000}
+    expected_cbd = {"expected_cost": None, "cannot_be_done": True}
+    assert score_run_result({"actual_cost": None, "actual_cannot_be_done": True}, spec_cbd, expected_cbd) is True
+    assert score_run_result({"actual_cost": 100000, "actual_cannot_be_done": False}, spec_cbd, expected_cbd) is False
