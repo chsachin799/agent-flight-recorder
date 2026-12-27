@@ -107,7 +107,7 @@ Added a deterministic, fail-closed rule-based checker mode (`check_root_cause(..
   - Total: **44 / 44**
   - False alarms on checked successful runs: **0 / 98** (**15** `cannot_be_done` runs returned `"unknown"`)
 - **Held-out tasks 41–60 (`held_out_runs.db`, `openai/gpt-oss-20b` on Groq):**
-  - **60 / 60** runs completed (**55 passed**, **5 failed**).
+  - **60 / 60** runs completed (**55 passed**, **5 failed**). (37 duplicate rows from an earlier shadowed batch were marked `excluded = 1` by creation order rather than deleted, leaving the earliest 3 runs per task.)
   - **Harness bug & fix:** An initial runner bug passed `res.get("final_answer")` (a `dict`/`None`) instead of `actual_cost` and passed `cannot_be_done` positionally as `actual_within_budget` to `check_success`, causing the first 37 completed runs to be marked failed. Fixed in `run_held_out.py` to reuse `run_batch.py`'s `check_success` signature and re-scored from recorded steps.
   - **Frozen rule-based checker on all 60 completed held-out runs (AI-assisted labels):**
     - Failures caught: **1 / 5** (caught the 1 wrong-GST arithmetic failure `068b6f8ff4ef`; the other 4 failures returned empty `final_answer` content with no `total_cost`, so the checker returned `"unknown"`).
