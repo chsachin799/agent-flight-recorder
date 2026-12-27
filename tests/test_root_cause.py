@@ -157,3 +157,102 @@ def test_groq_gemini_and_free_text_numbers_parse_error() -> None:
     res_free = check_root_cause("Plan catering", 1000, steps, llm_client=_ShapeLLM({"thought": "", "action": "final_answer", "summary": "200 guests at 500 = 100000, minus 15% = 85000"}))
     assert res_free["root_cause_step"] == "parse_error"
     assert res_free["method"] == "parse_error"
+
+
+def test_rule_based_checker_reads_only_task_budget_and_steps() -> None:
+    """Rule-based mode must only read task, budget, and recorded steps (never structured fields or labels)."""
+    from app.tools import execute_tool
+
+    g_res = execute_tool("read_guest_list", {}, db_path=":memory:", no_cache=True, inject_fault=False)
+    c_res = execute_tool("get_caterer_rate", {"caterer_name": "Royal Spice"}, db_path=":memory:", no_cache=True, inject_fault=False)
+    steps = [
+        {"step_index": 0, "tool_name": "read_guest_list", "tool_args_json": "{}", "tool_result_json": json.dumps(g_res), "llm_output_json": "{}"},
+        {"step_index": 1, "tool_name": "get_caterer_rate", "tool_args_json": json.dumps({"caterer_name": "Royal Spice"}), "tool_result_json": json.dumps(c_res), "llm_output_json": "{}"},
+        {"step_index": 2, "tool_name": None, "tool_args_json": None, "tool_result_json": None, "llm_output_json": json.dumps({"total_cost": 999999})},
+    ]
+    res = check_root_cause(
+        "Plan catering with Royal Spice for the listed guests, applying a 10% discount on the total.",
+        135000,
+        steps,
+        mode="rule",
+    )
+    assert res["root_cause_step"] == 2
+    assert res["method"] == "rule_recompute"
+
+
+def test_rule_based_checker_order_and_rounding_and_unknown() -> None:
+    """Verify rule order, integer rounding, and unknown fallback on unparseable tasks."""
+    from app.tools import execute_tool
+
+    g_res = execute_tool("read_guest_list", {}, db_path=":memory:", no_cache=True, inject_fault=False)
+    c_res = execute_tool("get_caterer_rate", {"caterer_name": "Annapurna"}, db_path=":memory:", no_cache=True, inject_fault=False)
+    steps = [
+        {"step_index": 0, "tool_name": "read_guest_list", "tool_args_json": "{}", "tool_result_json": json.dumps(g_res), "llm_output_json": "{}"},
+        {"step_index": 1, "tool_name": "get_caterer_rate", "tool_args_json": json.dumps({"caterer_name": "Annapurna"}), "tool_result_json": json.dumps(c_res), "llm_output_json": "{}"},
+        {"step_index": 2, "tool_name": None, "tool_args_json": None, "tool_result_json": None, "llm_output_json": json.dumps({"total_cost": 122199})},
+    ]
+    # Task 40 rule order: min 230 (extra veg -> 150 veg, 80 non_veg) -> +5% veg svc (78750 + 56000 = 134750) -> 10% tiered discount (121275) -> +5% GST (127339)
+    task_40 = (
+        "Plan catering with Annapurna for the listed guests; minimum 230 plates required, fill extra plates as veg. "
+        "First add a 5% service charge on veg plates only, then apply a tiered discount (5% if more than 150 plates, "
+        "or 10% if more than 200 plates; the discount applies to the subtotal including the service charge), then add 5% GST. "
+        "Round each step to the nearest integer."
+    )
+    res_mismatch = check_root_cause(task_40, 130000, steps, mode="rule")
+    assert res_mismatch["root_cause_step"] == 2
+    assert res_mismatch["method"] == "rule_recompute"
+
+    # Exact match -> unknown (no false alarm)
+    steps[-1]["llm_output_json"] = json.dumps({"total_cost": 127339})
+    res_ok = check_root_cause(task_40, 130000, steps, mode="rule")
+    assert res_ok["root_cause_step"] == "unknown"
+
+    # Unparseable / cannot_be_done task -> unknown
+    res_unk = check_root_cause("Plan wedding catering for the listed guests (no caterer specified).", 150000, steps, mode="rule")
+    assert res_unk["root_cause_step"] == "unknown"
+
+
+def test_rule_based_checker_tiered_without_plates_suffix_and_fail_closed() -> None:
+    """Verify Task 34 tiered wording ('total plates > 150') and fail-closed on unparsed rules."""
+    from app.tools import execute_tool
+
+    g_res = execute_tool("read_guest_list", {}, db_path=":memory:", no_cache=True, inject_fault=False)
+    c_res = execute_tool("get_caterer_rate", {"caterer_name": "Royal Spice"}, db_path=":memory:", no_cache=True, inject_fault=False)
+    steps = [
+        {"step_index": 0, "tool_name": "read_guest_list", "tool_args_json": "{}", "tool_result_json": json.dumps(g_res), "llm_output_json": "{}"},
+        {"step_index": 1, "tool_name": "get_caterer_rate", "tool_args_json": json.dumps({"caterer_name": "Royal Spice"}), "tool_result_json": json.dumps(c_res), "llm_output_json": "{}"},
+        {"step_index": 2, "tool_name": None, "tool_args_json": None, "tool_result_json": None, "llm_output_json": json.dumps({"total_cost": 143100})},
+    ]
+    task_34 = (
+        "Plan catering with Royal Spice for the listed guests; minimum 220 plates required, fill extra plates as veg. "
+        "Apply a tiered discount: 5% if total plates > 150, or 10% if total plates > 200. Round to the nearest integer."
+    )
+    assert check_root_cause(task_34, 145000, steps, mode="rule")["root_cause_step"] == "unknown"
+
+    # Fail-closed on made-up unparsed rule wordings (even with wrong agent total)
+    steps[-1]["llm_output_json"] = json.dumps({"total_cost": 1})
+    for made_up in [
+        "Plan catering with Royal Spice with a seasonal discount.",
+        "Plan catering with Royal Spice with a 5% service charge on all plates.",
+        "Plan catering with Royal Spice including applicable GST.",
+        "Plan catering with Royal Spice with a minimum order of plates.",
+    ]:
+        assert check_root_cause(made_up, 150000, steps, mode="rule")["root_cause_step"] == "unknown"
+
+
+def test_rule_based_checker_all_veg_without_read_guest_list() -> None:
+    """All-veg tasks that state 'for all 200 guests' should parse even if read_guest_list was not called."""
+    from app.tools import execute_tool
+
+    c_res = execute_tool("get_caterer_rate", {"caterer_name": "Royal Spice"}, db_path=":memory:", no_cache=True, inject_fault=False)
+    steps = [
+        {"step_index": 0, "tool_name": "get_caterer_rate", "tool_args_json": json.dumps({"caterer_name": "Royal Spice"}), "tool_result_json": json.dumps(c_res), "llm_output_json": "{}"},
+        {"step_index": 1, "tool_name": None, "tool_args_json": None, "tool_result_json": None, "llm_output_json": json.dumps({"total_cost": 136500})},
+    ]
+    task_23 = (
+        "Plan an all-veg menu with Royal Spice for all 200 guests, adding 5% GST. "
+        "Ignore the guest list's veg and non-veg split. All 200 guests eat the veg menu."
+    )
+    assert check_root_cause(task_23, 140000, steps, mode="rule")["root_cause_step"] == "unknown"
+    steps[-1]["llm_output_json"] = json.dumps({"total_cost": 130000})
+    assert check_root_cause(task_23, 140000, steps, mode="rule")["root_cause_step"] == 1

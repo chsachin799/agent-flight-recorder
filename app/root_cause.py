@@ -61,11 +61,114 @@ def _extract_total_from_llm_response(resp: Any) -> Optional[int]:
     return None
 
 
+def _rule_based_recompute(task: str, tool_results: List[Dict[str, Any]]) -> Optional[int]:
+    """Recompute expected total_cost deterministically from task text and recorded tool results only."""
+    t = task.lower()
+    if "no caterer specified" in t or "unknown number" in t:
+        return None
+
+    guests: Optional[Dict[str, Any]] = None
+    rates: Optional[Dict[str, Any]] = None
+    for item in tool_results:
+        name = item.get("tool_name")
+        res = item.get("tool_result")
+        if not isinstance(res, dict) or "error" in res:
+            continue
+        if name == "read_guest_list" and "veg" in res and "non_veg" in res:
+            guests = res
+        elif name == "get_caterer_rate" and "veg_rate" in res and "non_veg_rate" in res:
+            rates = res
+
+    all_veg = ("all-veg" in t) or ("all veg" in t)
+    if rates is None:
+        return None
+
+    if all_veg:
+        if guests is not None:
+            veg = int(guests.get("total_guests", int(guests["veg"]) + int(guests["non_veg"])))
+        else:
+            m_all = re.search(r"for\s+all\s+(\d+)\s+guests", t)
+            if not m_all:
+                return None
+            veg = int(m_all.group(1))
+        non_veg = 0
+    else:
+        if guests is None:
+            return None
+        veg = int(guests["veg"])
+        non_veg = int(guests["non_veg"])
+
+    m_min = re.search(r"minimum\s+(\d+)\s+plates", t)
+    if ("minimum" in t and "plate" in t) and not m_min:
+        return None
+    if m_min:
+        min_plates = int(m_min.group(1))
+        if (veg + non_veg) < min_plates:
+            extra = min_plates - (veg + non_veg)
+            m_extra = re.search(r"extra\s+plates\s+as\s+(non_veg|veg)", t)
+            if m_extra and m_extra.group(1) == "non_veg":
+                non_veg += extra
+            else:
+                veg += extra
+
+    veg_cost = veg * int(rates["veg_rate"])
+    m_svc = re.search(r"(\d+)%\s+service\s+charge\s+on\s+veg\s+plates", t)
+    if "service charge" in t and not m_svc:
+        return None
+    if m_svc:
+        svc_pct = int(m_svc.group(1))
+        veg_cost = int(round(veg_cost * (100 + svc_pct) / 100))
+
+    cost = veg_cost + non_veg * int(rates["non_veg_rate"])
+    total_plates = veg + non_veg
+
+    m_tier = re.search(
+        r"tiered\s+discount[^.]*?(\d+)%\s+if\s+(?:more\s+than|total\s+plates\s*>)\s*(\d+)(?:\s+plates)?,\s*or\s+(\d+)%\s+if\s+(?:more\s+than|total\s+plates\s*>)\s*(\d+)(?:\s+plates)?",
+        t,
+    )
+    if "tiered" in t and not m_tier:
+        return None
+    m_disc = None
+    if m_tier:
+        tiers = sorted(
+            [(int(m_tier.group(2)), int(m_tier.group(1))), (int(m_tier.group(4)), int(m_tier.group(3)))],
+            reverse=True,
+        )
+        for threshold, pct in tiers:
+            if total_plates > threshold:
+                cost = int(round(cost * (100 - pct) / 100))
+                break
+    else:
+        m_disc = re.search(r"(?:applying|apply)\s+(?:a|an)\s+(\d+)%\s+discount", t)
+        if m_disc:
+            disc_pct = int(m_disc.group(1))
+            cost = int(round(cost * (100 - disc_pct) / 100))
+
+    m_flat = re.search(r"(\d+)\s*inr\s+flat\s+discount", t)
+    if "flat discount" in t and not m_flat:
+        return None
+    if m_flat:
+        cost = cost - int(m_flat.group(1))
+
+    if "discount" in t and not (m_tier or m_disc or m_flat):
+        return None
+
+    m_gst = re.search(r"(\d+)%\s+gst", t)
+    if "gst" in t and not m_gst:
+        return None
+    if m_gst:
+        gst_pct = int(m_gst.group(1))
+        cost = int(round(cost * (100 + gst_pct) / 100))
+
+    return cost
+
+
 def check_root_cause(
     task: str,
     budget: int,
     steps: List[Dict[str, Any]],
     llm_client: Optional[LLMClient] = None,
+    mode: str = "llm",
 ) -> Dict[str, Any]:
     """Determine the root cause step using only task, budget, and recorded steps.
 
@@ -102,8 +205,19 @@ def check_root_cause(
             }
         )
 
-    # 2. All tool results match: recompute final amount via one LLM call (no_cache=True)
+    # 2. All tool results match: recompute final amount (rule-based or LLM)
     agent_total = _extract_agent_total(ordered)
+    if mode == "rule":
+        recomputed = _rule_based_recompute(task, tool_results_for_llm)
+        if recomputed is not None and agent_total is not None and recomputed != agent_total:
+            final_step = ordered[-1]["step_index"]
+            return {
+                "root_cause_step": final_step,
+                "method": "rule_recompute",
+                "reason": f"Rule-recomputed total {recomputed} differs from agent total {agent_total}",
+            }
+        return {"root_cause_step": "unknown", "method": "unknown", "reason": "no mismatch found"}
+
     if llm_client is not None and agent_total is not None:
         prompt = (
             f"Task: {task}\n"
