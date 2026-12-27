@@ -266,7 +266,9 @@ def test_streamlit_app_smoke_with_sample_db(monkeypatch) -> None:
         "get_settings",
         lambda: SimpleNamespace(db_path="nonexistent_local.db", llm_api_key=""),
     )
-    at = AppTest.from_file("ui/streamlit_app.py", default_timeout=15).run()
+    from pathlib import Path
+    app_path = Path(__file__).resolve().parent.parent / "ui" / "streamlit_app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=15).run()
     assert not at.exception
 
     # Click "See an example failure"
