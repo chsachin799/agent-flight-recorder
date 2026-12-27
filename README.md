@@ -97,6 +97,23 @@ Evaluated with `openai/gpt-oss-20b` on Groq:
   - Last step: **9 / 44** (on the 8 natural runs, last step would score **8 / 8**)
   - Random: **12 / 44**
 
+### Rule-Based Checker & Held-Out Evaluation (`mode="rule"`)
+
+Added a deterministic, fail-closed rule-based checker mode (`check_root_cause(..., mode="rule")`) alongside the existing LLM checker (`mode="llm"`). It re-implements the wedding-catering task rules in code, is domain-specific, and high accuracy on tasks 1–40 is expected by design.
+
+- **Tasks 1–40 (`flight_recorder.db`, 0 LLM calls):**
+  - Injected failures: **36 / 36**
+  - Natural failures: **8 / 8**
+  - Total: **44 / 44**
+  - False alarms on checked successful runs: **0 / 98** (**15** `cannot_be_done` runs returned `"unknown"`)
+- **Held-out tasks 41–60 (`held_out_runs.db`, `openai/gpt-oss-20b` on Groq):**
+  - **37 / 60** runs completed (**32 passed**, **5 failed**); **23 / 60** runs (task 53 reps 2–3, tasks 54–60) are pending due to Groq's 100 requests/day (RPD) rate limit.
+  - **Harness bug & fix:** An initial runner bug passed `res.get("final_answer")` (a `dict`/`None`) instead of `actual_cost` and passed `cannot_be_done` positionally as `actual_within_budget` to `check_success`, causing all 37 completed runs to be marked failed. Fixed in `run_held_out.py` to reuse `run_batch.py`'s `check_success` signature and re-scored the 37 completed runs from their recorded steps.
+  - **Frozen rule-based checker on the 37 completed held-out runs (AI-assisted labels):**
+    - Failures caught: **1 / 5** (caught the 1 wrong-GST arithmetic failure `068b6f8ff4ef`; the other 4 failures returned empty `final_answer` content with no `total_cost`, so the checker returned `"unknown"`).
+    - `last_step` baseline on the 5 failed runs: **5 / 5**
+    - False alarms on checked successful runs: **0 / 32** (**0** `"unknown"`)
+
 ## Limitations and Future Work
 
 - **Injected faults are only in tool results:** The checker re-runs the same deterministic tools, so 100% (36/36) on injected failures is expected by design.
